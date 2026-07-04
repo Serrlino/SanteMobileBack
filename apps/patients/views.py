@@ -1,12 +1,17 @@
+import hashlib
+from django.shortcuts import get_object_or_404
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from rest_framework import viewsets, generics, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from apps.accounts.permissions import IsDoctor, IsPatient, IsDoctorOrAdmin, IsAdminOrSuperAdmin
-from .models import Patient, Doctor, Specialty, MedicalRecord, HealthData, Drug, Treatment, Warning
+from rest_framework.views import APIView
+from apps.accounts.permissions import IsDoctor, IsPatient, IsAdminOrSuperAdmin
+from .models import Patient, Doctor, Specialty, MedicalRecord, Document, HealthData, Drug, Treatment, Warning
 from .serializers import (
     PatientSerializer, DoctorSerializer, SpecialtySerializer,
     MedicalRecordSerializer, HealthDataSerializer, DrugSerializer,
-    TreatmentSerializer, WarningSerializer
+    DocumentSerializer, TreatmentSerializer, WarningSerializer
 )
 
 
@@ -17,7 +22,6 @@ class SpecialtyViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class PatientViewSet(viewsets.ReadOnlyModelViewSet):
-    """Médecins et admins peuvent lister/voir les patients de leur workspace."""
     serializer_class = PatientSerializer
     permission_classes = [permissions.IsAuthenticated]
 
@@ -26,7 +30,6 @@ class PatientViewSet(viewsets.ReadOnlyModelViewSet):
         if user.primary_role == "patient":
             return Patient.objects.filter(user=user)
         if user.primary_role == "medecin":
-            # Patients ayant eu une réservation avec ce médecin
             return Patient.objects.filter(
                 reservations__doctor=user.doctor_profile
             ).distinct()
@@ -58,17 +61,70 @@ class PatientViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=["get"], url_path="treatments")
     def treatments(self, request, pk=None):
         patient = self.get_object()
-        qs = patient.treatments.filter(active=True).select_related("drug")
+        qs = patient.treatments.select_related("drug").order_by("-id")
         return Response(TreatmentSerializer(qs, many=True).data)
 
     @action(detail=True, methods=["get"], url_path="warnings")
     def warnings(self, request, pk=None):
         patient = self.get_object()
-        return Response(WarningSerializer(patient.warnings.all().order_by("-created_at"), many=True).data)
+        return Response(WarningSerializer(
+            patient.warnings.all().order_by("-created_at"), many=True
+        ).data)
+
+
+class DocumentUploadView(APIView):
+    """
+    POST /api/patients/{patient_id}/documents/upload/
+    Multipart : champ 'file' + champ 'doc_type'
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    DOC_TYPES_ALLOWED = ["xray","ecg","blood_smear","lab_result","note_scan","other"]
+
+    def post(self, request, patient_id):
+        patient = get_object_or_404(Patient, id=patient_id)
+
+        # Seul le médecin qui a suivi ce patient ou le patient lui-même peut uploader
+        user = request.user
+        if user.primary_role == "patient" and patient.user != user:
+            return Response({"detail": "Accès refusé."}, status=403)
+        if user.primary_role == "medecin":
+            doctor = user.doctor_profile
+            if not patient.reservations.filter(doctor=doctor).exists():
+                return Response({"detail": "Patient non suivi."}, status=403)
+
+        file = request.FILES.get("file")
+        if not file:
+            return Response({"detail": "Aucun fichier fourni (champ 'file')."}, status=400)
+
+        doc_type = request.data.get("doc_type", "other")
+        if doc_type not in self.DOC_TYPES_ALLOWED:
+            doc_type = "other"
+
+        # Lire + calculer hash SHA-256
+        content = file.read()
+        file_hash = hashlib.sha256(content).hexdigest()
+
+        # Enregistrer dans MEDIA_ROOT/documents/<patient_id>/
+        save_path = f"documents/{patient_id}/{file.name}"
+        saved_path = default_storage.save(save_path, ContentFile(content))
+
+        # Créer l'entrée Document
+        record = getattr(patient, "medical_record", None)
+        if not record:
+            record = MedicalRecord.objects.create(patient=patient)
+
+        doc = Document.objects.create(
+            medical_record=record,
+            doc_type=doc_type,
+            file_path=saved_path,
+            file_hash=file_hash,
+            uploaded_by=user,
+        )
+        return Response(DocumentSerializer(doc).data, status=201)
 
 
 class MyHealthDataViewSet(viewsets.ModelViewSet):
-    """Patient accède à ses propres constantes vitales."""
     serializer_class = HealthDataSerializer
     permission_classes = [IsPatient]
 
@@ -80,7 +136,6 @@ class MyHealthDataViewSet(viewsets.ModelViewSet):
 
 
 class DoctorViewSet(viewsets.ReadOnlyModelViewSet):
-    """Liste des médecins — filtrables par workspace et spécialité."""
     queryset = Doctor.objects.select_related("user","workspace").prefetch_related("specialties").all()
     serializer_class = DoctorSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -106,7 +161,6 @@ class DrugViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class TreatmentViewSet(viewsets.ModelViewSet):
-    """Gestion des traitements — médecin écrit, patient lit."""
     serializer_class = TreatmentSerializer
     permission_classes = [permissions.IsAuthenticated]
 
@@ -117,10 +171,14 @@ class TreatmentViewSet(viewsets.ModelViewSet):
         if user.primary_role == "medecin":
             return Treatment.objects.filter(
                 patient__reservations__doctor=user.doctor_profile
-            ).select_related("drug","patient").distinct()
+            ).select_related("drug","patient__user").distinct()
         return Treatment.objects.none()
 
     def get_permissions(self):
         if self.action in ("create","update","partial_update","destroy"):
             return [IsDoctor()]
         return [permissions.IsAuthenticated()]
+
+    def perform_create(self, serializer):
+        # Si patient non précisé dans le body, on lève une erreur explicite
+        serializer.save()

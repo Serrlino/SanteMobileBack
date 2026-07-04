@@ -12,6 +12,9 @@ class SubscriptionSerializer(serializers.ModelSerializer):
         model = PatientSubscription
         fields = ["id","patient","plan","plan_detail","start_date","end_date","status"]
         read_only_fields = ["id","start_date","end_date","status"]
+        extra_kwargs = {
+            "patient": {"required": False}
+        }
 
     def create(self, validated_data):
         from datetime import date, timedelta

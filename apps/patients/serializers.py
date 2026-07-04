@@ -39,10 +39,16 @@ class AccountantSerializer(serializers.ModelSerializer):
 
 
 class DocumentSerializer(serializers.ModelSerializer):
+    uploaded_by_name = serializers.SerializerMethodField()
     class Meta:
         model = Document
-        fields = ["id","doc_type","file_path","file_hash","uploaded_at","ocr_text","uploaded_by"]
-        read_only_fields = ["id","uploaded_at","file_hash","ocr_text"]
+        fields = ["id","doc_type","file_path","file_hash","uploaded_at",
+                  "ocr_text","uploaded_by","uploaded_by_name"]
+        read_only_fields = ["id","uploaded_at","file_hash","ocr_text","uploaded_by"]
+    def get_uploaded_by_name(self, obj):
+        if obj.uploaded_by:
+            return obj.uploaded_by.get_full_name() or obj.uploaded_by.username
+        return None
 
 
 class MedicalRecordSerializer(serializers.ModelSerializer):
@@ -57,9 +63,9 @@ class HealthDataSerializer(serializers.ModelSerializer):
         model = HealthData
         fields = ["id","type","value","date_time","source"]
         read_only_fields = ["id","date_time"]
-
     def create(self, validated_data):
-        return HealthData.objects.create(**validated_data)
+        patient = self.context["request"].user.patient_profile
+        return HealthData.objects.create(patient=patient, **validated_data)
 
 
 class DrugSerializer(serializers.ModelSerializer):
@@ -69,15 +75,24 @@ class DrugSerializer(serializers.ModelSerializer):
 
 
 class TreatmentSerializer(serializers.ModelSerializer):
-    drug = DrugSerializer(read_only=True)
-    drug_id = serializers.PrimaryKeyRelatedField(
+    drug        = DrugSerializer(read_only=True)
+    drug_id     = serializers.PrimaryKeyRelatedField(
         queryset=Drug.objects.all(), source="drug", write_only=True
     )
+    # patient_id en écriture : permet au médecin de préciser le patient
+    patient_id  = serializers.PrimaryKeyRelatedField(
+        queryset=Patient.objects.all(), source="patient", write_only=True, required=False
+    )
+    patient_name = serializers.SerializerMethodField()
+
     class Meta:
         model = Treatment
-        fields = ["id","drug","drug_id","consultation","dose","frequency",
-                  "start_date","end_date","active"]
+        fields = ["id","drug","drug_id","patient_id","patient_name",
+                  "consultation","dose","frequency","start_date","end_date","active"]
         read_only_fields = ["id"]
+
+    def get_patient_name(self, obj):
+        return obj.patient.user.get_full_name() or obj.patient.user.username
 
 
 class WarningSerializer(serializers.ModelSerializer):
