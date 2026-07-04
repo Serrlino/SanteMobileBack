@@ -11,4 +11,4 @@
 
 #
 sql.sql
-*.seed.py
+seed.py
